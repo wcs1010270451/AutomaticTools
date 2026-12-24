@@ -3,8 +3,10 @@ package com.automatictools.app
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -12,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -31,23 +34,39 @@ class MainActivity : Activity() {
     private lateinit var navBar: LinearLayout
 
     private var currentTab = 0 // 0: Home, 1: Tools, 2: Profile
-    private var entitledToolCodes = emptySet<String>()
     private var activeToolDetail: JSONObject? = null
-    private var activeToolOwned = false
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val updates = AppUpdater(this)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildRootView())
         switchTab(0)
+        updates.start(savedInstanceState)
     }
 
     override fun onResume() {
         super.onResume()
+        updates.onResume()
         val detail = activeToolDetail
         if (currentTab == 1 && detail != null) {
-            showToolDetail(detail, activeToolOwned)
+            showToolDetail(detail)
         }
+    }
+
+    override fun onPause() {
+        updates.onPause()
+        super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        updates.saveState(outState)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onDestroy() {
+        updates.close()
+        super.onDestroy()
     }
 
     // ─── Root layout ───────────────────────────────────────────────────
@@ -78,23 +97,41 @@ class MainActivity : Activity() {
 
         navBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false
             setBackgroundColor(Color.WHITE)
             elevation = dp(8).toFloat()
-            setPadding(0, dp(8), 0, dp(8))
         }
-        navBar.addView(navItem("主页", 0), lp(0, 1f))
-        navBar.addView(navItem("工具", 1), lp(0, 1f))
-        navBar.addView(navItem("个人", 2), lp(0, 1f))
+        navBar.addView(navItem("主页", R.drawable.ic_nav_home, 0), lp(0, 1f))
+        navBar.addView(navItem("工具", R.drawable.ic_nav_tools, 1), lp(0, 1f))
+        navBar.addView(navItem("个人", R.drawable.ic_nav_profile, 2), lp(0, 1f))
         root.addView(navBar, matchWrap())
 
         return root
     }
 
-    private fun navItem(label: String, index: Int): TextView = TextView(this).apply {
+    private fun navItem(label: String, iconRes: Int, index: Int): TextView = TextView(this).apply {
+        val states = arrayOf(intArrayOf(android.R.attr.state_selected), intArrayOf())
+        val colors = ColorStateList(states, intArrayOf(Color.rgb(29, 78, 216), Color.rgb(71, 85, 105)))
+        val indicator = GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            setColor(ColorStateList(states, intArrayOf(Color.rgb(219, 234, 254), Color.TRANSPARENT)))
+        }
+        val icon = requireNotNull(getDrawable(iconRes)).mutate().apply { setTintList(colors) }
+        val badge = LayerDrawable(arrayOf(indicator, icon)).apply {
+            setLayerGravity(1, Gravity.CENTER)
+            setBounds(0, 0, dp(60), dp(32))
+        }
+        setCompoundDrawables(null, badge, null, null)
+        compoundDrawablePadding = dp(3)
         text = label
-        textSize = 14f
+        textSize = 17f
+        includeFontPadding = false
         gravity = Gravity.CENTER
-        setTextColor(if (currentTab == index) Color.rgb(37, 99, 235) else Color.GRAY)
+        setTextColor(colors)
+        val ripple = TypedValue()
+        theme.resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)
+        setBackgroundResource(ripple.resourceId)
+        setPadding(0, dp(8), 0, dp(8))
         setOnClickListener { switchTab(index) }
     }
 
@@ -103,8 +140,7 @@ class MainActivity : Activity() {
         activeToolDetail = null
         contentFrame.removeAllViews()
         for (i in 0 until navBar.childCount) {
-            val tv = navBar.getChildAt(i) as TextView
-            tv.setTextColor(if (i == index) Color.rgb(37, 99, 235) else Color.GRAY)
+            navBar.getChildAt(i).isSelected = i == index
         }
         when (index) {
             0 -> contentFrame.addView(buildHomeView())
@@ -123,7 +159,7 @@ class MainActivity : Activity() {
         val loggedIn = UserManager.isLoggedIn(this)
         val username = UserManager.getUsername(this).orEmpty()
         val email = UserManager.getEmail(this).orEmpty()
-        if (!loggedIn) entitledToolCodes = emptySet()
+        val codes = Entitlements.cached(this)
 
         container.addView(TextView(this).apply {
             text = if (loggedIn) "你好，${username.ifBlank { "用户" }}" else "欢迎使用 AutomaticTools"
@@ -173,7 +209,7 @@ class MainActivity : Activity() {
         metrics.addView(homeMetric("账户状态", accountStatus, if (loggedIn) "已登录" else "未登录"), lp(0, 1f).apply {
             rightMargin = dp(5)
         })
-        metrics.addView(homeMetric("已开通工具", toolCount, "${entitledToolCodes.size} 项"), lp(0, 1f).apply {
+        metrics.addView(homeMetric("已开通工具", toolCount, "${codes.size} 项"), lp(0, 1f).apply {
             leftMargin = dp(5)
             rightMargin = dp(5)
         })
@@ -183,7 +219,7 @@ class MainActivity : Activity() {
         container.addView(metrics, matchWrap())
 
         val syncStatus = TextView(this).apply {
-            text = if (loggedIn) "正在同步账户数据..." else "登录后显示最新工具权限"
+            text = if (loggedIn) "正在读取工具授权…" else "登录后显示最新工具权限"
             textSize = 12f
             setTextColor(Color.rgb(100, 116, 139))
             setPadding(0, dp(14), 0, 0)
@@ -191,37 +227,16 @@ class MainActivity : Activity() {
         container.addView(syncStatus, matchWrap())
 
         if (loggedIn) {
-            val token = UserManager.getToken(this) ?: return scroll.root
-            Thread {
-                try {
-                    val userResult = ApiClient.me(token)
-                    userResult.optJSONObject("user")?.let { UserManager.updateUserInfo(this, it) }
-                    val entitlementResult = ApiClient.myEntitlements(token)
-                    val codes = entitlementCodes(entitlementResult.optJSONArray("entitlements") ?: JSONArray())
-                    entitledToolCodes = codes
-                    mainHandler.post {
-                        accountStatus.text = "正常"
-                        toolCount.text = "${codes.size} 项"
-                        syncStatus.text = "账户数据已同步"
-                        syncStatus.setTextColor(Color.rgb(22, 163, 74))
-                    }
-                } catch (e: ApiError) {
-                    mainHandler.post {
-                        if (e.status == 401) {
-                            UserManager.logout(this)
-                            if (currentTab == 0) switchTab(0)
-                        } else {
-                            syncStatus.text = e.message ?: "同步失败"
-                            syncStatus.setTextColor(Color.rgb(220, 38, 38))
-                        }
-                    }
-                } catch (_: Exception) {
-                    mainHandler.post {
-                        syncStatus.text = "暂时无法连接服务器"
-                        syncStatus.setTextColor(Color.rgb(220, 38, 38))
-                    }
+            Entitlements.load(this) { grants, message ->
+                if (isDestroyed || isFinishing) return@load
+                if (!UserManager.isLoggedIn(this)) {
+                    if (currentTab == 0) switchTab(0)
+                    return@load
                 }
-            }.start()
+                toolCount.text = "${(grants ?: Entitlements.cached(this)).size} 项"
+                syncStatus.text = message
+                syncStatus.setTextColor(if (grants == null) Color.rgb(220, 38, 38) else Color.rgb(22, 163, 74))
+            }
         }
 
         return scroll.root
@@ -282,43 +297,67 @@ class MainActivity : Activity() {
         container.addView(toolsContainer, matchWrap())
         contentFrame.addView(scroll.root)
 
-        Thread {
-            try {
-                val tools = ApiClient.listTools().optJSONArray("tools") ?: JSONArray()
-                val token = UserManager.getToken(this)
-                entitledToolCodes = if (token == null) {
-                    emptySet()
-                } else {
-                    entitlementCodes(ApiClient.myEntitlements(token).optJSONArray("entitlements") ?: JSONArray())
-                }
+        val prefs = UserManager.prefs(this)
+        var catalog = prefs.getString(UserManager.TOOL_CATALOG, null)?.let {
+            runCatching { JSONArray(it) }.getOrNull()
+        }
+        var catalogStatus: String? = if (catalog == null) "正在更新工具列表…" else null
+        var grantError: String? = null
 
-                mainHandler.post {
-                    loadingLabel.visibility = View.GONE
-                    toolsContainer.removeAllViews()
-                    if (tools.length() == 0) {
-                        loadingLabel.text = "暂无可用工具"
-                        loadingLabel.visibility = View.VISIBLE
-                        return@post
-                    }
-                    for (i in 0 until tools.length()) {
-                        val tool = tools.getJSONObject(i)
-                        val owned = entitledToolCodes.contains(tool.optString("code"))
-                        toolsContainer.addView(toolCard(tool, owned), matchWrap(if (i == 0) 0 else 10))
-                    }
-                }
-            } catch (e: ApiError) {
-                mainHandler.post {
-                    if (e.status == 401) UserManager.logout(this)
-                    loadingLabel.text = e.message ?: "工具加载失败"
-                    loadingLabel.setTextColor(Color.rgb(220, 38, 38))
-                }
-            } catch (_: Exception) {
-                mainHandler.post {
-                    loadingLabel.text = "暂时无法连接服务器"
-                    loadingLabel.setTextColor(Color.rgb(220, 38, 38))
-                }
+        fun render() {
+            if (isDestroyed || contentFrame.getChildAt(0) !== scroll.root) return
+            val owned = Entitlements.cached(this)
+            val tools = catalog ?: JSONArray()
+            val error = grantError ?: catalogStatus
+            loadingLabel.visibility = if (error == null) View.GONE else View.VISIBLE
+            loadingLabel.text = error
+            toolsContainer.removeAllViews()
+            val displayed = mutableSetOf<String>()
+            fun add(tool: JSONObject) {
+                val code = tool.optString("code")
+                if (code.isBlank() || !displayed.add(code)) return
+                toolsContainer.addView(toolCard(tool, code in owned), matchWrap(if (displayed.size == 1) 0 else 10))
             }
-        }.start()
+            for (i in 0 until tools.length()) tools.optJSONObject(i)?.let(::add)
+            // A cached grant must remain reachable even if the public catalog is unavailable.
+            if ("auto_click" in owned) add(JSONObject().put("code", "auto_click").put("name", "自动点击器"))
+            if (RECRUIT_CODE !in displayed) {
+                add(JSONObject().put("code", RECRUIT_CODE).put("name", "智能招募")
+                    .put("description", "按红色或橙色及以上品质自动招募。")
+                    .put("previewOnly", RECRUIT_CODE !in owned))
+            }
+        }
+
+        render()
+        if (catalog == null) {
+            Thread {
+                val tools = runCatching { ApiClient.listTools().getJSONArray("tools") }.getOrNull()
+                mainHandler.post {
+                    if (tools != null) prefs.edit().putString(UserManager.TOOL_CATALOG, tools.toString()).apply()
+                    catalog = tools
+                    catalogStatus = if (tools == null) "工具列表加载失败，已显示本地工具" else null
+                    render()
+                }
+            }.start()
+        }
+        if (UserManager.isLoggedIn(this)) {
+            val initial = Entitlements.cached(this)
+            Entitlements.load(this) { grants, message ->
+                grantError = if (grants == null) message else null
+                if (grants != initial) render()
+            }
+        }
+    }
+
+    private fun openToolDetail(tool: JSONObject) {
+        showToolDetail(tool)
+        val code = tool.optString("code")
+        if (!UserManager.isLoggedIn(this) || code in Entitlements.cached(this)) return
+        Entitlements.load(this, code) { codes, message ->
+            if (isDestroyed || activeToolDetail !== tool) return@load
+            if (codes == null) Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            if (code in codes.orEmpty() || !UserManager.isLoggedIn(this)) showToolDetail(tool)
+        }
     }
 
     private fun toolCard(tool: JSONObject, owned: Boolean): View {
@@ -331,7 +370,7 @@ class MainActivity : Activity() {
             elevation = dp(2).toFloat()
             isClickable = true
             isFocusable = true
-            setOnClickListener { showToolDetail(tool, owned) }
+            setOnClickListener { openToolDetail(tool) }
         }
 
         val headerRow = LinearLayout(this).apply {
@@ -345,7 +384,12 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
         headerRow.addView(TextView(this).apply {
-            text = if (owned) "已解锁" else "未解锁"
+            text = when {
+                owned -> "已解锁"
+                UserManager.supportsLocalTrial(tool.optString("code")) -> "本地测试"
+                tool.optBoolean("previewOnly") -> "待上架"
+                else -> "未解锁"
+            }
             textSize = 12f
             setTextColor(if (owned) Color.rgb(22, 163, 74) else Color.rgb(148, 163, 184))
             setPadding(dp(8), dp(2), dp(8), dp(2))
@@ -373,16 +417,19 @@ class MainActivity : Activity() {
         return card
     }
 
-    private fun showToolDetail(tool: JSONObject, owned: Boolean) {
+    private fun showToolDetail(tool: JSONObject) {
         currentTab = 1
         activeToolDetail = tool
-        activeToolOwned = owned
+        val owned = tool.optString("code") in Entitlements.cached(this)
         contentFrame.removeAllViews()
         val scroll = scrollable {
             setPadding(dp(20), dp(18), dp(20), dp(28))
         }
         val container = scroll.content
         val toolCode = tool.optString("code")
+        val recruitment = toolCode == RECRUIT_CODE
+        val trial = !owned && UserManager.supportsLocalTrial(toolCode)
+        val canTest = trial && UserManager.isLoggedIn(this)
         val toolName = tool.optString("name").ifBlank { "自动点击器" }
 
         container.addView(TextView(this).apply {
@@ -408,7 +455,11 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(15, 23, 42))
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         titleRow.addView(TextView(this).apply {
-            text = if (owned) "已开通" else "未开通"
+            text = when {
+                owned -> "已开通"
+                trial -> "本地测试"
+                else -> "未开通"
+            }
             textSize = 12f
             setTextColor(if (owned) Color.rgb(21, 128, 61) else Color.rgb(154, 103, 0))
             setPadding(dp(9), dp(4), dp(9), dp(4))
@@ -419,14 +470,20 @@ class MainActivity : Activity() {
         })
         header.addView(titleRow, matchWrap())
         header.addView(TextView(this).apply {
-            text = tool.optString("description").ifBlank { "锁定屏幕坐标，按设定间隔持续点击。" }
+            text = tool.optString("description").ifBlank {
+                if (recruitment) "根据品质和抽取结果自动招募、换轮。" else "锁定屏幕坐标，按设定间隔持续点击。"
+            }
             textSize = 13f
             setTextColor(Color.rgb(100, 116, 139))
             setPadding(0, dp(8), 0, 0)
         }, matchWrap())
         container.addView(header, matchWrap())
 
-        if (!owned) {
+        if (trial && !canTest) {
+            container.addView(actionButton("登录后直接测试").apply {
+                setOnClickListener { switchTab(2) }
+            }, matchWrap(16))
+        } else if (!owned && !trial && !tool.optBoolean("previewOnly")) {
             container.addView(sectionTitle("工具开通"), matchWrap(20))
             val accessPanel = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -467,6 +524,7 @@ class MainActivity : Activity() {
                     redeemButton.isEnabled = false
                     redeemButton.text = "正在兑换..."
                     UserManager.redeemCode(this, licenseCode) { success, message, result ->
+                        if (isDestroyed || activeToolDetail !== tool) return@redeemCode
                         redeemButton.isEnabled = true
                         redeemButton.text = "兑换并开通"
                         if (!success) {
@@ -475,10 +533,8 @@ class MainActivity : Activity() {
                         }
                         val redeemedTool = result?.optJSONObject("tool")?.optString("code").orEmpty()
                         if (redeemedTool == toolCode) {
-                            entitledToolCodes = entitledToolCodes + toolCode
-                            activeToolOwned = true
                             Toast.makeText(this, "兑换成功，工具已开通", Toast.LENGTH_SHORT).show()
-                            showToolDetail(tool, true)
+                            showToolDetail(tool)
                         } else {
                             Toast.makeText(this, "授权码已兑换，但对应的是其他工具", Toast.LENGTH_LONG).show()
                             switchTab(1)
@@ -499,12 +555,23 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(14))
             background = cardBackground()
         }
-        listOf(
+        val instructions = if (recruitment) listOf(
+            "1. 使用 Android 11 或以上版本，推荐模拟器设为 720 × 1280 竖屏全屏。",
+            "2. 开启悬浮窗和无障碍服务，打开招募面板后点「展开」设置目标、刷新令和钻石首抽。启动招募会关闭自动点击器。",
+            "点系统无障碍快捷图标可打开、隐藏或显示招募面板。隐藏后招募仍会继续消耗资源，如需暂停请先点「暂停」。按住竖条顶部灰条或状态文字拖动，移动时会暂停，松手后自动贴边。",
+            "3. 进入限时招募，勾选跳过动画。点「识别」核对四个位置和下一步，再点「开始」。",
+            "MuMu 提示截图黑屏时，先退出游戏里的刷新弹窗。展开面板选择「录屏兼容」，收起后点「识别」，按系统提示共享整个屏幕。画面仅用于本机识别，暂停或关闭面板即停止共享。",
+            "4. 只抽红色时，有红卡就追红卡，有橙无红只抽一次就换轮。红橙全抽时抽齐两种目标。",
+            "场上无红橙时，幸运值到 58/60、59/60、78/80 或 79/80 就每轮首抽一次再换轮。其余情况使用刷新令，用完即暂停。",
+            "5. 画面仅在本机处理。异常时暂停，请手动检查余额和界面，回到招募页重新识别。",
+            "6. 点「暂停」保留进度。展开规则也会暂停，修改后收起并重新识别。要退出，点「展开」再点底部的「关闭面板」。",
+        ) else if (toolCode == "auto_click") listOf(
             "1. 开启悬浮窗权限和 AutomaticTools 无障碍服务。",
             "2. 启动悬浮控制，将准星拖到需要点击的位置。",
             "3. 点击“锁定”，选择或自定义点击间隔，再点击“开始”。",
             "4. 运行时可在迷你面板暂停、继续或展开设置。",
-        ).forEachIndexed { index, text ->
+        ) else listOf("当前安卓版本暂不支持此工具。")
+        instructions.forEachIndexed { index, text ->
             guide.addView(TextView(this).apply {
                 this.text = text
                 textSize = 13f
@@ -514,7 +581,7 @@ class MainActivity : Activity() {
         }
         container.addView(guide, matchWrap(8))
 
-        if (owned) {
+        if ((owned || canTest) && (recruitment || toolCode == "auto_click")) {
             container.addView(sectionTitle("使用准备"), matchWrap(20))
             overlayStatus = statusText()
             accessibilityStatus = statusText()
@@ -529,21 +596,38 @@ class MainActivity : Activity() {
                 ClickAccessibilityService.isRunning,
             ) { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }, matchWrap(10))
 
-            container.addView(actionButton("启动悬浮控制").apply {
+            val closePanel = if (recruitment) actionButton("关闭招募面板").apply {
+                visibility = if (ClickAccessibilityService.recruitmentOpen) View.VISIBLE else View.GONE
+                setTextColor(Color.rgb(51, 65, 85))
+                background = whiteInput()
+                setOnClickListener {
+                    ClickAccessibilityService.stopRecruitment()
+                    visibility = View.GONE
+                }
+            } else null
+            container.addView(actionButton(if (recruitment) "打开招募面板" else "启动悬浮控制").apply {
                 setOnClickListener {
                     when {
+                        recruitment && Build.VERSION.SDK_INT < 30 ->
+                            Toast.makeText(this@MainActivity, "智能招募需要 Android 11 或以上版本", Toast.LENGTH_LONG).show()
                         !Settings.canDrawOverlays(this@MainActivity) ->
                             Toast.makeText(this@MainActivity, "请先开启悬浮窗权限", Toast.LENGTH_SHORT).show()
                         !ClickAccessibilityService.isRunning ->
                             Toast.makeText(this@MainActivity, "请先开启无障碍服务", Toast.LENGTH_SHORT).show()
                         else -> {
-                            Toast.makeText(this@MainActivity, "正在验证工具授权...", Toast.LENGTH_SHORT).show()
-                            startService(Intent(this@MainActivity, OverlayService::class.java))
+                            if (recruitment) {
+                                if (ClickAccessibilityService.openRecruitment()) {
+                                    closePanel?.visibility = View.VISIBLE
+                                } else {
+                                    Toast.makeText(this@MainActivity, "请检查登录和无障碍服务", Toast.LENGTH_LONG).show()
+                                }
+                            } else startService(Intent(this@MainActivity, OverlayService::class.java))
                         }
                     }
                     refreshStatuses()
                 }
             }, matchWrap(18))
+            if (closePanel != null) container.addView(closePanel, matchWrap(8))
             refreshStatuses()
         }
 
@@ -591,14 +675,6 @@ class MainActivity : Activity() {
         setTextColor(Color.rgb(15, 23, 42))
     }
 
-    private fun entitlementCodes(items: JSONArray): Set<String> {
-        val result = mutableSetOf<String>()
-        for (index in 0 until items.length()) {
-            items.optJSONObject(index)?.optString("toolCode")?.takeIf { it.isNotBlank() }?.let(result::add)
-        }
-        return result
-    }
-
     // ─── Tab 2: Profile / Login / Register ─────────────────────────────
 
     private fun buildProfileView(): View {
@@ -612,8 +688,13 @@ class MainActivity : Activity() {
             buildLoggedInView(container)
         } else {
             buildLoginView(container)
+            container.addView(updateMenuItem())
         }
         return scroll.root
+    }
+
+    private fun updateMenuItem() = profileMenuItem("检查更新", "当前版本 v${BuildConfig.VERSION_NAME}") {
+        updates.check(manual = true)
     }
 
     private fun buildLoginView(container: LinearLayout) {
@@ -726,10 +807,10 @@ class MainActivity : Activity() {
         }, matchWrap())
 
         // Menu items
-        container.addView(profileMenuItem("同步云端数据", "从服务器拉取最新账号信息") {
-            UserManager.fetchMe(this) { success, msg ->
+        container.addView(profileMenuItem("同步云端数据", "刷新账号信息和工具授权") {
+            UserManager.syncAccount(this) { success, msg ->
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                if (success) switchTab(2)
+                if (currentTab == 2 && (success || !UserManager.isLoggedIn(this))) switchTab(2)
             }
         })
 
@@ -741,8 +822,9 @@ class MainActivity : Activity() {
             Toast.makeText(this, "教程功能开发中", Toast.LENGTH_SHORT).show()
         })
 
+        container.addView(updateMenuItem())
         container.addView(profileMenuItem("关于我们", "版本信息与联系方式") {
-            Toast.makeText(this, "AutomaticTools v1.0", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "AutomaticTools v${BuildConfig.VERSION_NAME}", Toast.LENGTH_SHORT).show()
         })
 
         // Logout

@@ -26,6 +26,7 @@ npm run build
 
 - `windows/dist/AutomaticTools.exe`
 - `android/app/build/outputs/apk/release/app-release.apk`
+- 同一次 `assembleRelease` 生成的 `android/app/build/outputs/apk/release/android-update.json`
 
 Windows：
 
@@ -39,7 +40,7 @@ macOS：
 sh frontend/prepare-downloads.sh
 ```
 
-脚本会复制并重命名安装包到 `frontend/downloads`。安装包被 Git 忽略，不会随源码仓库迁移。
+脚本会把安装包和 Android 更新信息一起复制到 `frontend/downloads`。这些文件被 Git 忽略。每次发布 Android 新版本请先按[安卓发布说明](../android/README.md#应用内更新)构建正式包。部署后可访问 `https://autumnwind.top/downloads/android-update.json` 检查版本号。
 
 ## 构建和推送镜像
 

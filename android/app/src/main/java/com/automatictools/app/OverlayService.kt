@@ -56,11 +56,13 @@ class OverlayService : Service() {
     private var intervalMs = 1000L
     private var clickCount = 0
     private var authorizationInProgress = false
+    private var destroyed = false
     private var intervalDialog: AlertDialog? = null
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        active = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -73,7 +75,9 @@ class OverlayService : Service() {
         }
 
         authorizationInProgress = true
+        val token = UserManager.getToken(this)
         UserManager.verifyEntitlement(this, TOOL_CODE) { authorized, message ->
+            if (destroyed || token != UserManager.getToken(this)) return@verifyEntitlement
             authorizationInProgress = false
             if (!authorized) {
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show()
@@ -85,6 +89,7 @@ class OverlayService : Service() {
                 stopSelf(startId)
                 return@verifyEntitlement
             }
+            ClickAccessibilityService.stopRecruitment()
             if (!::targetView.isInitialized) {
                 createTarget()
                 createPanel()
@@ -98,6 +103,8 @@ class OverlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        if (active === this) active = null
+        destroyed = true
         intervalDialog?.dismiss()
         stopClicking()
         if (::targetView.isInitialized && targetAttached) {
@@ -672,6 +679,16 @@ class OverlayService : Service() {
         (value * resources.displayMetrics.density).toInt()
 
     companion object {
+        private var active: OverlayService? = null
+
+        // A shortcut tap must not replace an existing clicker session with recruitment.
+        internal fun expandIfOpen(): Boolean {
+            val service = active ?: return false
+            if (!service.panelAttached && !service.miniAttached) return false
+            service.expandPanel()
+            return true
+        }
+
         private const val TOOL_CODE = "auto_click"
         private const val MIN_INTERVAL_MS = 100
     }

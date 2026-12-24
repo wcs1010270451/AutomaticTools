@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">自动点击器</string>
-    <string name="accessibility_description">允许自动点击器在锁定的屏幕坐标发送点击手势。</string>
+    <string name="accessibility_description">自动点击和智能招募使用点击手势。智能招募仅在你启动识别或运行时截取屏幕，在本机判断招募状态，不保存或上传截图。</string>
 </resources>

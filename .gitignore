@@ -17,6 +17,7 @@ Thumbs.db
 *.msix
 *.apk
 *.aab
+frontend/downloads/android-update.json
 
 # Windows/Python build output
 windows/build/

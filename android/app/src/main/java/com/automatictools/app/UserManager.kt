@@ -5,26 +5,41 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
+import android.util.Base64
 import org.json.JSONObject
 import java.util.UUID
 
 object UserManager {
     private const val PREFS_NAME = "user_prefs"
+    internal const val TOOL_CATALOG = "tool_catalog"
     private const val KEY_TOKEN = "auth_token"
     private const val KEY_USER_ID = "user_id"
     private const val KEY_USERNAME = "username"
     private const val KEY_EMAIL = "email"
     private const val KEY_DEVICE_ID = "device_id"
 
-    private fun prefs(context: Context): SharedPreferences =
+    internal fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun isLoggedIn(context: Context): Boolean =
-        prefs(context).getString(KEY_TOKEN, null)?.isNotBlank() == true
+    fun isLoggedIn(context: Context): Boolean = getToken(context) != null
 
-    fun getToken(context: Context): String? =
-        prefs(context).getString(KEY_TOKEN, null)
+    // Use exp only to shorten a session, never as a source of grants. Existing
+    // installations already have the server-issued token but no cached expiry.
+    private data class Session(val token: String, val owner: Long, val expiresAt: Long)
+    @Volatile private var session: Session? = null
+
+    fun getToken(context: Context): String? {
+        val token = prefs(context).getString(KEY_TOKEN, null) ?: return null
+        val current = session?.takeIf { it.token == token } ?: runCatching {
+            val payload = Base64.decode(token.split('.')[1], Base64.URL_SAFE or Base64.NO_WRAP)
+            val claims = JSONObject(String(payload, Charsets.UTF_8))
+            Session(token, claims.getLong("sub"), claims.getLong("exp")).also { session = it }
+        }.getOrNull() ?: return null
+        return token.takeIf {
+            current.expiresAt > System.currentTimeMillis() / 1000 &&
+                current.owner > 0 && current.owner == getUserId(context)
+        }
+    }
 
     fun getUsername(context: Context): String? =
         prefs(context).getString(KEY_USERNAME, null)
@@ -44,8 +59,10 @@ object UserManager {
         return id
     }
 
-    fun saveAuth(context: Context, token: String, user: JSONObject) {
+    private fun saveAuth(context: Context, token: String, user: JSONObject) {
         prefs(context).edit().apply {
+            Entitlements.clear(this)
+            remove(TOOL_CATALOG)
             putString(KEY_TOKEN, token)
             putLong(KEY_USER_ID, user.optLong("id", 0))
             putString(KEY_USERNAME, user.optString("username", ""))
@@ -54,7 +71,7 @@ object UserManager {
         }
     }
 
-    fun updateUserInfo(context: Context, user: JSONObject) {
+    private fun updateUserInfo(context: Context, user: JSONObject) {
         prefs(context).edit().apply {
             putLong(KEY_USER_ID, user.optLong("id", 0))
             putString(KEY_USERNAME, user.optString("username", ""))
@@ -65,47 +82,34 @@ object UserManager {
 
     fun logout(context: Context) {
         prefs(context).edit().apply {
+            Entitlements.clear(this)
             remove(KEY_TOKEN)
             remove(KEY_USER_ID)
             remove(KEY_USERNAME)
             remove(KEY_EMAIL)
             apply()
         }
+        session = null
         context.stopService(Intent(context, OverlayService::class.java))
+        ClickAccessibilityService.stopRecruitment()
     }
+
+    // Only after a successful authenticated request. Never add test access to account entitlements.
+    internal fun supportsLocalTrial(toolCode: String): Boolean =
+        BuildConfig.DEBUG && toolCode == RECRUIT_CODE
 
     fun verifyEntitlement(
         context: Context,
         toolCode: String,
         callback: (Boolean, String) -> Unit,
     ) {
-        val token = getToken(context) ?: run {
-            callback(false, "请先登录后再启动工具")
-            return
-        }
-
-        Thread {
-            try {
-                val result = ApiClient.myEntitlements(token)
-                val entitlements = result.optJSONArray("entitlements")
-                val authorized = entitlements?.let { items ->
-                    (0 until items.length()).any { index ->
-                        items.optJSONObject(index)?.optString("toolCode") == toolCode
-                    }
-                } == true
-                val message = if (authorized) "授权验证成功" else "尚未兑换此工具，请先兑换授权码"
-                mainHandler.post { callback(authorized, message) }
-            } catch (e: ApiError) {
-                mainHandler.post {
-                    if (e.status == 401) {
-                        logout(context)
-                    }
-                    callback(false, e.message ?: "授权验证失败")
-                }
-            } catch (_: Exception) {
-                mainHandler.post { callback(false, "无法连接服务器，暂时不能启动工具") }
+        Entitlements.load(context, toolCode) { codes, message ->
+            when {
+                codes == null -> callback(false, message)
+                toolCode in codes || supportsLocalTrial(toolCode) -> callback(true, "授权验证成功")
+                else -> callback(false, "尚未兑换此工具，请先兑换授权码")
             }
-        }.start()
+        }
     }
 
     // --- Async API operations (run on background thread, callback on main) ---
@@ -119,8 +123,11 @@ object UserManager {
                 val result = ApiClient.login(account, password, deviceId)
                 val token = result.getString("token")
                 val user = result.getJSONObject("user")
-                saveAuth(context, token, user)
-                mainHandler.post { callback(true, "登录成功") }
+                mainHandler.post {
+                    saveAuth(context, token, user)
+                    Entitlements.load(context) { _, _ -> }
+                    callback(true, "登录成功")
+                }
             } catch (e: ApiError) {
                 mainHandler.post { callback(false, e.message ?: "登录失败") }
             } catch (e: Exception) {
@@ -143,8 +150,11 @@ object UserManager {
                 val result = ApiClient.register(email, emailCode, password, username, deviceId)
                 val token = result.getString("token")
                 val user = result.getJSONObject("user")
-                saveAuth(context, token, user)
-                mainHandler.post { callback(true, "注册成功") }
+                mainHandler.post {
+                    saveAuth(context, token, user)
+                    Entitlements.load(context) { _, _ -> }
+                    callback(true, "注册成功")
+                }
             } catch (e: ApiError) {
                 mainHandler.post { callback(false, e.message ?: "注册失败") }
             } catch (e: Exception) {
@@ -166,34 +176,46 @@ object UserManager {
         }.start()
     }
 
-    fun fetchMe(context: Context, callback: (Boolean, String) -> Unit) {
-        val token = getToken(context) ?: return
+    fun syncAccount(context: Context, callback: (Boolean, String) -> Unit) {
+        val token = getToken(context) ?: return callback(false, "请重新登录")
         Thread {
-            try {
-                val result = ApiClient.me(token)
-                updateUserInfo(context, result.optJSONObject("user") ?: result)
-                mainHandler.post { callback(true, "同步成功") }
-            } catch (e: ApiError) {
-                mainHandler.post { callback(false, e.message ?: "同步失败") }
-            } catch (e: Exception) {
-                mainHandler.post { callback(false, "无法连接服务器，请检查网络。") }
+            val result = runCatching { ApiClient.me(token).getJSONObject("user") }
+            mainHandler.post {
+                if (getToken(context) != token) return@post
+                val user = result.getOrNull()
+                if (user == null || user.optLong("id") != getUserId(context)) {
+                    if ((result.exceptionOrNull() as? ApiError)?.status == 401) logout(context)
+                    callback(false, if (isLoggedIn(context)) "账号同步失败" else "登录已失效，请重新登录")
+                    return@post
+                }
+                updateUserInfo(context, user)
+                prefs(context).edit().remove(TOOL_CATALOG).apply()
+                Entitlements.load(context, force = true) { codes, message ->
+                    callback(codes != null, if (codes != null) "账号和工具授权已同步" else message)
+                }
             }
         }.start()
     }
 
     fun redeemCode(context: Context, code: String, callback: (Boolean, String, JSONObject?) -> Unit) {
-        val token = getToken(context) ?: run {
-            callback(false, "请先登录", null)
-            return
-        }
+        val token = getToken(context) ?: return callback(false, "请先登录", null)
         Thread {
-            try {
-                val result = ApiClient.redeemLicenseCode(token, code)
-                mainHandler.post { callback(true, "兑换成功", result) }
-            } catch (e: ApiError) {
-                mainHandler.post { callback(false, e.message ?: "兑换失败", null) }
-            } catch (e: Exception) {
-                mainHandler.post { callback(false, "无法连接服务器，请检查网络。", null) }
+            val result = runCatching { ApiClient.redeemLicenseCode(token, code) }
+            mainHandler.post {
+                if (getToken(context) != token) return@post
+                val redemption = result.getOrNull()
+                if (redemption == null) {
+                    val error = result.exceptionOrNull() as? ApiError
+                    if (error?.status == 401) logout(context)
+                    callback(false, error?.message ?: "无法连接服务器，请检查网络。", null)
+                    return@post
+                }
+                // The redemption response has no expiry. Fetch the canonical list
+                // instead of treating every redeemed tool as a lifetime grant.
+                Entitlements.load(context, force = true) { codes, _ ->
+                    val confirmed = redemption.optJSONObject("tool")?.optString("code").orEmpty() in codes.orEmpty()
+                    callback(confirmed, if (confirmed) "兑换成功" else "已兑换，请在个人页同步云端数据", redemption)
+                }
             }
         }.start()
     }

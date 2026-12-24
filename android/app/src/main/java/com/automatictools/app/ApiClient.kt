@@ -14,7 +14,7 @@ class ApiError(message: String, val status: Int = 0) : Exception(message)
 class NetworkError(message: String) : Exception(message)
 
 object ApiClient {
-    private const val BASE_URL = "https://autumnwind.top"
+    internal const val BASE_URL = "https://autumnwind.top"
     private const val TIMEOUT_MS = 15_000
 
     fun sendEmailCode(email: String): JSONObject {
